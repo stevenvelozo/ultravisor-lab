@@ -1,0 +1,18 @@
+{
+	"name": "authenticated-meadow-api",
+	"version": "1.0.0",
+	"private": true,
+	"description": "A real meadow-endpoints REST API with row-level authorization, for the ultravisor-lab 'datamapper-remote-source' stack. Stands in for a Headlight-style upstream: reads are scoped to the caller's session customer and writes are refused outright without one — enforced by meadow-endpoints' own behavior-injection hooks, not by a proxy.",
+	"main": "api.js",
+	"scripts": {
+		"start": "node api.js"
+	},
+	"dependencies": {
+		"fable": "^3.1.81",
+		"meadow": "^2.0.48",
+		"meadow-connection-mysql": "^1.0.20",
+		"meadow-endpoints": "^4.1.3",
+		"orator": "^6.1.3",
+		"orator-serviceserver-restify": "^2.0.12"
+	}
+}

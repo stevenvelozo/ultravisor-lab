@@ -1,0 +1,104 @@
+name: unnest-validation
+
+# Self-contained local stack validating DataMapperTransform:UnnestRecords end to
+# end as a UV operation only. One MySQL backs both the source Document and the
+# target MoistureReading (single databeacon connection 'main'). The data-mapper +
+# databeacon run from the PUBLISHED ghcr images (validates the deployed artifact);
+# Ultravisor + auth-beacon build from the local monorepo checkout. No host ports
+# are published — the one-shot seeder asserts internally; read its logs for the verdict.
+
+services:
+  unnest-mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: retold1234567890
+      MYSQL_DATABASE: unnest
+    volumes:
+      - ./source-init.sql:/docker-entrypoint-initdb.d/01-unnest.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -pretold1234567890 --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  ultravisor:
+    build:
+      context: ../../../ultravisor
+    ports:
+      - "54322:54321"
+    environment:
+      ULTRAVISOR_LOG_LEVEL: info
+      ULTRAVISOR_BOOTSTRAP_USER: admin
+      ULTRAVISOR_BOOTSTRAP_PASSWORD: admin
+      UltravisorBeaconHeartbeatMs: "600000"
+      UltravisorWebSocketMaxPayloadMB: "768"
+      UltravisorBeaconWebSocketMaxPayloadMB: "768"
+      UltravisorBeaconWorkItemTimeoutMs: "1800000"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"require('http').get('http://localhost:54321/status',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  auth-beacon:
+    build:
+      context: ../../../ultravisor-auth-beacon
+    command: ["node", "bin/ultravisor-auth-beacon.js", "--ultravisor", "http://ultravisor:54321", "--name", "auth-beacon"]
+    depends_on:
+      ultravisor:
+        condition: service_healthy
+
+  databeacon:
+    image: ghcr.io/fable-retold/retold-databeacon:latest
+    environment:
+      DATABEACON_ULTRAVISOR_URL: http://ultravisor:54321
+      DATABEACON_BEACON_NAME: databeacon
+      DATABEACON_BEACON_PASSWORD: admin
+      DATABEACON_MAX_CONCURRENT: "5"
+    depends_on:
+      ultravisor:
+        condition: service_healthy
+      unnest-mysql:
+        condition: service_healthy
+
+  data-mapper:
+    # Local build (not the published image) so in-flight mapper changes are
+    # exercised; switch back to ghcr.io/fable-retold/retold-data-mapper:latest
+    # once they publish.
+    build:
+      context: ../../../retold-data-mapper
+    ports:
+      - "28395:8395"
+    command: ["node", "bin/retold-data-mapper.js", "serve", "--ultravisor", "http://ultravisor:54321", "--name", "data-mapper"]
+    environment:
+      RETOLD_DATA_MAPPER_BEACON_USER: admin
+      RETOLD_DATA_MAPPER_BEACON_PASSWORD: admin
+      DATA_MAPPER_MAX_INMEMORY_ROWS: "250000"
+      UltravisorBeaconWebSocketMaxPayloadMB: "768"
+      UltravisorBeaconWorkItemTimeoutMs: "1800000"
+      RETOLD_DATA_MAPPER_BOOTSTRAP_CONNECTIONS: '[{"BeaconName":"databeacon","ConnectionName":"main","Type":"MySQL","Config":{"Server":"unnest-mysql","Port":3306,"Database":"unnest","User":"root","Password":"retold1234567890"},"AutoConnect":true,"Description":"source+target MySQL for unnest validation"}]'
+    depends_on:
+      ultravisor:
+        condition: service_healthy
+      databeacon:
+        condition: service_started
+      unnest-mysql:
+        condition: service_healthy
+
+  seeder:
+    image: node:20-alpine
+    restart: "no"
+    volumes:
+      - ./:/app:ro
+    environment:
+      MAPPER_BASE: http://data-mapper:8395
+      SEED_SCOPE: unnest-validation
+      BEACON_NAME: databeacon
+      CONN_NAME: main
+      EXPECTED_ROWS: "3"
+    command: ["node", "/app/seed-unnest-validation.js"]
+    depends_on:
+      data-mapper:
+        condition: service_started
+      databeacon:
+        condition: service_started

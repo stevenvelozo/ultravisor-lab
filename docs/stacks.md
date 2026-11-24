@@ -109,7 +109,7 @@ A stack spec may carry an optional `InitOperation` that configures the stack aft
 
 ## Bundled Presets
 
-Ten presets ship under `source/stacks/presets/`. Cloning a preset produces an editable stack with a fresh hash and `PresetSource` set; you then fill in inputs and launch.
+Eleven presets ship under `source/stacks/presets/`. Cloning a preset produces an editable stack with a fresh hash and `PresetSource` set; you then fill in inputs and launch.
 
 | Preset | What it brings up |
 |---|---|
@@ -123,6 +123,7 @@ Ten presets ship under `source/stacks/presets/`. Cloning a preset produces an ed
 | `preset-retold-labs` | Ultravisor + `retold-labs`, ready for machine-learning beacons; built from the local monorepo checkout. |
 | `preset-data-platform` | The full data-platform topology: Ultravisor + auth beacon + configs / lake / opdb / customer / dashboard databeacons + synth databeacon + retold-data-mapper + meadow-integration, plus the postgres + mysql backends. Beacon-to-backend connections are wired by the operator after launch. |
 | `preset-data-platform-synth-demo` | The same topology as the data platform, tuned as a click-and-run demo. |
+| `preset-datamapper-remote-source` | **Self-asserting** data stack for the one source shape no other preset covers: a REMOTE-FRONTED, row-level-authenticated source. mysql <- `databeacon-source` (MySQL) <- `session-gate` (a proxy that answers an unauthenticated read with an empty 200 rather than a 401) <- `databeacon-remote` (a `MeadowEndpoints` connection) <- Ultravisor <- retold-data-mapper, plus a one-shot probe that wires the connections and runs four assertions with paired controls (direct INN read, session-forwarded PullRecords, INN-as-read-locator PullRecords, CloneStream) and exits 0/1. Read the verdict with `docker logs <project>-datamapper-defect-probe-1`. |
 
 Downstream apps that embed the lab can inject their own preset directories - see [Configuration](configuration.md#embedding-the-lab).
 

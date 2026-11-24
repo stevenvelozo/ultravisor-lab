@@ -1,0 +1,214 @@
+{
+	"Hash": "preset-datamapper-remote-source",
+	"Name": "Data Mapper — Remote-Fronted Source (self-asserting)",
+	"SchemaVersion": 1,
+	"Description": "Self-asserting stack that reproduces the two silent data-loss defects seen when retold-data-mapper pulls from a REMOTE-FRONTED, row-level-authenticated source (a `MeadowEndpoints`-typed databeacon connection — the shape `headlight_api` has, and the shape no other lab preset covers). Topology: mysql (customer data) <- databeacon-source (MySQL connection) <- session-gate (a proxy that models row-level auth: a read arriving without the caller's session gets an EMPTY 200, not a 401) <- databeacon-remote (MeadowEndpoints connection) <- ultravisor <- retold-data-mapper. A one-shot probe wires the connections, then runs four assertions with paired controls: (A) an INN-list filter read straight off the source beacon, (B) an unfiltered PullRecords through the remote-fronting beacon with a forwarded session, (C) the same pull with the INN list as the read locator, and (D) a CloneStream over the same source. B and D differ only in which data-mapper handler runs; A and C differ only in whether the MeadowEndpoints dialect re-serializes the filter. Assertions E through G swap the simulated gate for `authenticated-meadow-api`, a REAL meadow-endpoints service that enforces row scoping through its own behavior-injection hooks — reads scoped to the session's customer, writes refused outright without one — so what they say about session forwarding transfers to a production API rather than to a proxy: (E) PullRecords against real enforcement, (E2) a hand-issued bulk write with and without a session, proving the authorizer actually gates writes, (F) CloneStream writing into that target, and (G) WriteRecords doing the same. F and G are reported but do NOT decide the exit code unless STRICT_WRITE_AUTH=1 — the write-side session contract is an open question, not a settled one. Read the verdict with `docker logs <project>-datamapper-defect-probe-1`; the probe exits 0 (green) or 1 (red). NOTE: assertion C turns on foxhound's MeadowEndpoints dialect, which the beacons install from npm rather than build from source — so C is a regression gate on the PUBLISHED foxhound (>= 2.0.31), not on your checkout.",
+	"Inputs":
+	{
+		"DataRoot":
+		{
+			"Type": "folder",
+			"Default": "${HOME}/retold-stacks/datamapper-remote-source",
+			"Description": "Base directory for all volume mounts (mysql + ultravisor + each beacon + mapper). Subdirectories are created on first launch."
+		},
+		"MonorepoRoot":
+		{
+			"Type": "folder",
+			"Default": "${env.RETOLD_MONOREPO_ROOT}",
+			"Description": "Path to your retold monorepo checkout. ultravisor, retold-databeacon, retold-data-mapper and the probe image are all built from MonorepoRoot/modules/... at launch, so local source edits are picked up on every `up`."
+		},
+		"DBPassword":
+		{
+			"Type": "secret",
+			"Default": "",
+			"Description": "Root password for the mysql container holding the simulated customer database."
+		},
+		"GateSession":
+		{
+			"Type": "secret",
+			"Default": "LAB-SESSION",
+			"Description": "The session id the probe forwards on every run and the session-gate requires before it will return rows. A read that reaches the gate without it gets an empty 200."
+		},
+		"UVPort": { "Type": "port", "Default": 54721, "Description": "Host port for the Ultravisor API." },
+		"MysqlPort": { "Type": "port", "Default": 13399, "Description": "Host port for the customer-database mysql listener." },
+		"SourceBeaconPort": { "Type": "port", "Default": 18389, "Description": "Host port for the source retold-databeacon (MySQL connection)." },
+		"RemoteBeaconPort": { "Type": "port", "Default": 18390, "Description": "Host port for the remote-fronting retold-databeacon (MeadowEndpoints connection)." },
+		"GatePort": { "Type": "port", "Default": 18396, "Description": "Host port for the session-gate proxy — GET /__gate/requests to see which upstream reads carried a session." },
+		"AuthAPIPort": { "Type": "port", "Default": 18397, "Description": "Host port for the row-level-authenticated meadow-endpoints API — the real-authorizer upstream behind assertions E through G." },
+		"MapperPort": { "Type": "port", "Default": 18395, "Description": "Host port for retold-data-mapper's REST + web UI." }
+	},
+	"Components":
+	[
+		{
+			"Hash": "mysql",
+			"Type": "docker-service",
+			"Image": "mysql:8.0",
+			"Ports": [ { "Host": "${input.MysqlPort}", "Container": 3306 } ],
+			"Volumes": [ { "Host": "${input.DataRoot}/mysql/data", "Container": "/var/lib/mysql", "Mode": "rw" } ],
+			"Files":
+			[
+				{
+					"Path": "/docker-entrypoint-initdb.d/01-customerdb.sql",
+					"Content": "CREATE TABLE IF NOT EXISTS City (\n\tIDCity INT NOT NULL AUTO_INCREMENT PRIMARY KEY,\n\tGUIDCity VARCHAR(36) NOT NULL DEFAULT '',\n\tCreateDate DATETIME NULL,\n\tCreatingIDUser INT NOT NULL DEFAULT 0,\n\tUpdateDate DATETIME NULL,\n\tUpdatingIDUser INT NOT NULL DEFAULT 0,\n\tDeleted TINYINT NOT NULL DEFAULT 0,\n\tDeleteDate DATETIME NULL,\n\tDeletingIDUser INT NOT NULL DEFAULT 0,\n\tIDCustomer INT NOT NULL DEFAULT 0,\n\tCityName VARCHAR(128) NOT NULL DEFAULT '',\n\tStateCode VARCHAR(8) NOT NULL DEFAULT '',\n\tPopulation INT NOT NULL DEFAULT 0\n) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n\nINSERT INTO City (GUIDCity, CreateDate, UpdateDate, IDCustomer, CityName, StateCode, Population) VALUES\n\t(UUID(), NOW(), NOW(), 1, 'Seattle', 'WA', 749256),\n\t(UUID(), NOW(), NOW(), 1, 'Portland', 'OR', 652503),\n\t(UUID(), NOW(), NOW(), 1, 'Boise', 'ID', 235684),\n\t(UUID(), NOW(), NOW(), 1, 'Spokane', 'WA', 228989),\n\t(UUID(), NOW(), NOW(), 1, 'Tacoma', 'WA', 219346),\n\t(UUID(), NOW(), NOW(), 1, 'Eugene', 'OR', 176654),\n\t(UUID(), NOW(), NOW(), 1, 'Salem', 'OR', 175535),\n\t(UUID(), NOW(), NOW(), 1, 'Bellevue', 'WA', 151854),\n\t(UUID(), NOW(), NOW(), 1, 'Everett', 'WA', 110629),\n\t(UUID(), NOW(), NOW(), 1, 'Nampa', 'ID', 100200);\n\nCREATE TABLE IF NOT EXISTS CityMirror (\n\tIDCityMirror INT NOT NULL AUTO_INCREMENT PRIMARY KEY,\n\tGUIDCityMirror VARCHAR(36) NOT NULL DEFAULT '',\n\tCreateDate DATETIME NULL,\n\tCreatingIDUser INT NOT NULL DEFAULT 0,\n\tUpdateDate DATETIME NULL,\n\tUpdatingIDUser INT NOT NULL DEFAULT 0,\n\tDeleted TINYINT NOT NULL DEFAULT 0,\n\tDeleteDate DATETIME NULL,\n\tDeletingIDUser INT NOT NULL DEFAULT 0,\n\tIDCustomer INT NOT NULL DEFAULT 0,\n\tSourceIDCity INT NOT NULL DEFAULT 0,\n\tCityName VARCHAR(128) NOT NULL DEFAULT '',\n\tStateCode VARCHAR(8) NOT NULL DEFAULT '',\n\tPopulation INT NOT NULL DEFAULT 0\n) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n\nCREATE TABLE IF NOT EXISTS CityMirrorSecure (\n\tIDCityMirrorSecure INT NOT NULL AUTO_INCREMENT PRIMARY KEY,\n\tGUIDCityMirrorSecure VARCHAR(36) NOT NULL DEFAULT '',\n\tCreateDate DATETIME NULL,\n\tCreatingIDUser INT NOT NULL DEFAULT 0,\n\tUpdateDate DATETIME NULL,\n\tUpdatingIDUser INT NOT NULL DEFAULT 0,\n\tDeleted TINYINT NOT NULL DEFAULT 0,\n\tDeleteDate DATETIME NULL,\n\tDeletingIDUser INT NOT NULL DEFAULT 0,\n\tIDCustomer INT NOT NULL DEFAULT 0,\n\tSourceIDCity INT NOT NULL DEFAULT 0,\n\tCityName VARCHAR(128) NOT NULL DEFAULT '',\n\tStateCode VARCHAR(8) NOT NULL DEFAULT '',\n\tPopulation INT NOT NULL DEFAULT 0\n) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n"
+				}
+			],
+			"Environment":
+			{
+				"MYSQL_ROOT_PASSWORD": "${input.DBPassword}",
+				"MYSQL_DATABASE": "customerdb"
+			},
+			"HealthCheck":
+			{
+				"Command": "mysqladmin ping -h localhost -uroot -p${input.DBPassword}",
+				"IntervalSec": 5,
+				"TimeoutSec": 3,
+				"RetriesBeforeFail": 24
+			},
+			"DependsOn": []
+		},
+		{
+			"Hash": "ultravisor",
+			"Type": "docker-build-from-folder",
+			"BuildContext": "${input.MonorepoRoot}/modules/apps/ultravisor",
+			"Dockerfile": "Dockerfile",
+			"Ports": [ { "Host": "${input.UVPort}", "Container": 54321 } ],
+			"Volumes": [ { "Host": "${input.DataRoot}/ultravisor/data", "Container": "/app/data", "Mode": "rw" } ],
+			"Environment": { "ULTRAVISOR_LOG_LEVEL": "info" },
+			"HealthCheck":
+			{
+				"Command": "node -e \"const h=require('http');h.get('http://localhost:54321/status',(r)=>{process.exit(r.statusCode===200?0:1)}).on('error',()=>process.exit(1))\"",
+				"IntervalSec": 5,
+				"TimeoutSec": 3,
+				"RetriesBeforeFail": 24
+			},
+			"DependsOn": []
+		},
+		{
+			"Hash": "databeacon-source",
+			"Type": "docker-build-from-folder",
+			"BuildContext": "${input.MonorepoRoot}/modules/apps/retold-databeacon",
+			"Dockerfile": "Dockerfile",
+			"Ports": [ { "Host": "${input.SourceBeaconPort}", "Container": 8389 } ],
+			"Volumes": [ { "Host": "${input.DataRoot}/databeacon/source", "Container": "/app/data", "Mode": "rw" } ],
+			"Environment":
+			{
+				"DATABEACON_ULTRAVISOR_URL": "http://${component.ultravisor.host}:54321",
+				"DATABEACON_BEACON_NAME": "source-databeacon",
+				"DATABEACON_BEACON_PASSWORD": "${input.GateSession}",
+				"DATABEACON_MAX_CONCURRENT": "5"
+			},
+			"DependsOn": [ "ultravisor", "mysql" ]
+		},
+		{
+			"Hash": "session-gate",
+			"Type": "docker-build-from-folder",
+			"BuildContext": "${input.MonorepoRoot}/modules/apps/ultravisor-lab/source/stacks/assets/datamapper-defect-harness",
+			"Dockerfile": "Dockerfile",
+			"Ports": [ { "Host": "${input.GatePort}", "Container": 8390 } ],
+			"Command": [ "node", "session-gate.js" ],
+			"Environment":
+			{
+				"GATE_PORT": "8390",
+				"TARGET_HOST": "${component.databeacon-source.host}",
+				"TARGET_PORT": "8389",
+				"GATE_SESSION": "${input.GateSession}",
+				"SESSION_COOKIE": "UserSession"
+			},
+			"HealthCheck":
+			{
+				"Command": "node -e \"const h=require('http');h.get('http://localhost:8390/__gate/health',(r)=>{process.exit(r.statusCode===200?0:1)}).on('error',()=>process.exit(1))\"",
+				"IntervalSec": 5,
+				"TimeoutSec": 3,
+				"RetriesBeforeFail": 12
+			},
+			"DependsOn": [ "databeacon-source" ]
+		},
+		{
+			"Hash": "authenticated-meadow-api",
+			"Type": "docker-build-from-folder",
+			"BuildContext": "${input.MonorepoRoot}/modules/apps/ultravisor-lab/source/stacks/assets/authenticated-meadow-api",
+			"Dockerfile": "Dockerfile",
+			"Ports": [ { "Host": "${input.AuthAPIPort}", "Container": 8397 } ],
+			"Environment":
+			{
+				"API_PORT": "8397",
+				"MYSQL_HOST": "${component.mysql.host}",
+				"MYSQL_PORT": "3306",
+				"MYSQL_USER": "root",
+				"MYSQL_PASSWORD": "${input.DBPassword}",
+				"MYSQL_DATABASE": "customerdb",
+				"API_SESSION": "${input.GateSession}",
+				"API_CUSTOMER": "1"
+			},
+			"HealthCheck":
+			{
+				"Command": "node -e \"const h=require('http');h.get('http://localhost:8397/health',(r)=>{process.exit(r.statusCode===200?0:1)}).on('error',()=>process.exit(1))\"",
+				"IntervalSec": 5,
+				"TimeoutSec": 3,
+				"RetriesBeforeFail": 24
+			},
+			"DependsOn": [ "mysql" ]
+		},
+		{
+			"Hash": "databeacon-remote",
+			"Type": "docker-build-from-folder",
+			"BuildContext": "${input.MonorepoRoot}/modules/apps/retold-databeacon",
+			"Dockerfile": "Dockerfile",
+			"Ports": [ { "Host": "${input.RemoteBeaconPort}", "Container": 8389 } ],
+			"Volumes": [ { "Host": "${input.DataRoot}/databeacon/remote", "Container": "/app/data", "Mode": "rw" } ],
+			"Environment":
+			{
+				"DATABEACON_ULTRAVISOR_URL": "http://${component.ultravisor.host}:54321",
+				"DATABEACON_BEACON_NAME": "remote-databeacon",
+				"DATABEACON_BEACON_PASSWORD": "${input.GateSession}",
+				"DATABEACON_MAX_CONCURRENT": "5"
+			},
+			"DependsOn": [ "ultravisor", "session-gate", "authenticated-meadow-api" ]
+		},
+		{
+			"Hash": "retold-data-mapper",
+			"Type": "docker-build-from-folder",
+			"BuildContext": "${input.MonorepoRoot}/modules/apps/retold-data-mapper",
+			"Dockerfile": "Dockerfile",
+			"Ports": [ { "Host": "${input.MapperPort}", "Container": 18401 } ],
+			"Volumes": [ { "Host": "${input.DataRoot}/data-mapper", "Container": "/app/data", "Mode": "rw" } ],
+			"Command":
+			[
+				"node", "/app/bin/retold-data-mapper.js",
+				"--port", "18401",
+				"--ultravisor", "http://ultravisor:54321",
+				"--name", "data-mapper-beacon"
+			],
+			"DependsOn": [ "ultravisor" ]
+		},
+		{
+			"Hash": "datamapper-defect-probe",
+			"Type": "docker-build-from-folder",
+			"BuildContext": "${input.MonorepoRoot}/modules/apps/ultravisor-lab/source/stacks/assets/datamapper-defect-harness",
+			"Dockerfile": "Dockerfile",
+			"RestartPolicy": "no",
+			"Command": [ "node", "probe.js" ],
+			"Environment":
+			{
+				"UV_URL": "http://${component.ultravisor.host}:54321",
+				"SOURCE_BEACON_URL": "http://${component.databeacon-source.host}:8389",
+				"REMOTE_BEACON_URL": "http://${component.databeacon-remote.host}:8389",
+				"GATE_URL": "http://${component.session-gate.host}:8390",
+				"AUTH_API_URL": "http://${component.authenticated-meadow-api.host}:8397",
+				"SOURCE_BEACON_NAME": "source-databeacon",
+				"REMOTE_BEACON_NAME": "remote-databeacon",
+				"MAPPER_BEACON_NAME": "data-mapper-beacon",
+				"MYSQL_HOST": "${component.mysql.host}",
+				"MYSQL_PORT": "3306",
+				"MYSQL_USER": "root",
+				"MYSQL_PASSWORD": "${input.DBPassword}",
+				"MYSQL_DATABASE": "customerdb",
+				"GATE_SESSION": "${input.GateSession}",
+				"TOTAL_CITIES": "10",
+				"INN_KEYS": "1,3,5",
+				"READY_TIMEOUT_MS": "300000"
+			},
+			"DependsOn": [ "ultravisor", "mysql", "databeacon-source", "session-gate", "authenticated-meadow-api", "databeacon-remote", "retold-data-mapper" ]
+		}
+	]
+}

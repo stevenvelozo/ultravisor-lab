@@ -1,0 +1,52 @@
+{
+	"Tables":
+	{
+		"City":
+		{
+			"MeadowSchema":
+			{
+				"Scope": "City",
+				"Schema":
+				[
+					{ "Column": "IDCity", "Type": "AutoIdentity" },
+					{ "Column": "GUIDCity", "Type": "AutoGUID", "Size": "36" },
+					{ "Column": "CreateDate", "Type": "CreateDate" },
+					{ "Column": "CreatingIDUser", "Type": "CreateIDUser" },
+					{ "Column": "UpdateDate", "Type": "UpdateDate" },
+					{ "Column": "UpdatingIDUser", "Type": "UpdateIDUser" },
+					{ "Column": "Deleted", "Type": "Deleted" },
+					{ "Column": "DeleteDate", "Type": "DeleteDate" },
+					{ "Column": "DeletingIDUser", "Type": "DeleteIDUser" },
+					{ "Column": "IDCustomer", "Type": "Integer" },
+					{ "Column": "CityName", "Type": "String", "Size": "128" },
+					{ "Column": "StateCode", "Type": "String", "Size": "8" },
+					{ "Column": "Population", "Type": "Integer" }
+				]
+			}
+		},
+		"CityMirrorSecure":
+		{
+			"MeadowSchema":
+			{
+				"Scope": "CityMirrorSecure",
+				"Schema":
+				[
+					{ "Column": "IDCityMirrorSecure", "Type": "AutoIdentity" },
+					{ "Column": "GUIDCityMirrorSecure", "Type": "AutoGUID", "Size": "36" },
+					{ "Column": "CreateDate", "Type": "CreateDate" },
+					{ "Column": "CreatingIDUser", "Type": "CreateIDUser" },
+					{ "Column": "UpdateDate", "Type": "UpdateDate" },
+					{ "Column": "UpdatingIDUser", "Type": "UpdateIDUser" },
+					{ "Column": "Deleted", "Type": "Deleted" },
+					{ "Column": "DeleteDate", "Type": "DeleteDate" },
+					{ "Column": "DeletingIDUser", "Type": "DeleteIDUser" },
+					{ "Column": "IDCustomer", "Type": "Integer" },
+					{ "Column": "SourceIDCity", "Type": "Integer" },
+					{ "Column": "CityName", "Type": "String", "Size": "128" },
+					{ "Column": "StateCode", "Type": "String", "Size": "8" },
+					{ "Column": "Population", "Type": "Integer" }
+				]
+			}
+		}
+	}
+}

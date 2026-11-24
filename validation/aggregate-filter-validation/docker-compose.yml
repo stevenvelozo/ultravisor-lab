@@ -1,0 +1,146 @@
+name: aggregate-filter-validation
+
+# Self-contained local stack validating the SQLAggregate source filter end to
+# end as UV operations only. One MySQL backs both the source PlanRow and the
+# target PlanRollup (single databeacon connection 'main').
+#
+# Unlike unnest-validation, BOTH retold-databeacon and retold-data-mapper build
+# from the local monorepo checkout — the filter spans the two of them (emitter
+# in the beacon, translator + compiler in the mapper), so a published image on
+# either side would be testing last week's code.
+#
+# No host ports are published for the assertions: the runner asserts through
+# the mapper's REST surface and the verifier asserts the resulting table state
+# in SQL. Read their logs for the verdict:
+#
+#   docker compose up --build --abort-on-container-exit --exit-code-from verifier
+#   docker compose logs runner verifier
+
+services:
+  aggfilter-mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: retold1234567890
+      MYSQL_DATABASE: aggfilter
+    volumes:
+      - ./source-init.sql:/docker-entrypoint-initdb.d/01-aggfilter.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -pretold1234567890 --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  ultravisor:
+    build:
+      context: ../../../ultravisor
+    ports:
+      - "54323:54321"
+    environment:
+      ULTRAVISOR_LOG_LEVEL: info
+      ULTRAVISOR_BOOTSTRAP_USER: admin
+      ULTRAVISOR_BOOTSTRAP_PASSWORD: admin
+      UltravisorBeaconHeartbeatMs: "600000"
+      UltravisorBeaconWorkItemTimeoutMs: "1800000"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"require('http').get('http://localhost:54321/status',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  auth-beacon:
+    build:
+      context: ../../../ultravisor-auth-beacon
+    command: ["node", "bin/ultravisor-auth-beacon.js", "--ultravisor", "http://ultravisor:54321", "--name", "auth-beacon"]
+    depends_on:
+      ultravisor:
+        condition: service_healthy
+
+  databeacon:
+    # Local build: the aggregate SQL emitter under test lives here.
+    build:
+      context: ../../../retold-databeacon
+    environment:
+      DATABEACON_ULTRAVISOR_URL: http://ultravisor:54321
+      DATABEACON_BEACON_NAME: databeacon
+      DATABEACON_BEACON_PASSWORD: admin
+      DATABEACON_MAX_CONCURRENT: "5"
+    depends_on:
+      ultravisor:
+        condition: service_healthy
+      aggfilter-mysql:
+        condition: service_healthy
+
+  # The PUBLISHED image — i.e. an emitter from before the filter existed, which
+  # ignores spec keys it does not recognize. S19 aggregates through this beacon
+  # to prove a new mapper refuses the result rather than silently returning the
+  # whole table. Delete this service once a release carrying the filter ships.
+  legacy-databeacon:
+    image: ghcr.io/fable-retold/retold-databeacon:latest
+    environment:
+      DATABEACON_ULTRAVISOR_URL: http://ultravisor:54321
+      DATABEACON_BEACON_NAME: legacy-databeacon
+      DATABEACON_BEACON_PASSWORD: admin
+      DATABEACON_MAX_CONCURRENT: "5"
+    depends_on:
+      ultravisor:
+        condition: service_healthy
+      aggfilter-mysql:
+        condition: service_healthy
+
+  data-mapper:
+    # Local build: the filter translator, the AggregateStream handler, and the
+    # SQLAggregate compiler under test all live here.
+    build:
+      context: ../../../retold-data-mapper
+    ports:
+      - "28396:8395"
+    command: ["node", "bin/retold-data-mapper.js", "serve", "--ultravisor", "http://ultravisor:54321", "--name", "data-mapper"]
+    environment:
+      RETOLD_DATA_MAPPER_BEACON_USER: admin
+      RETOLD_DATA_MAPPER_BEACON_PASSWORD: admin
+      UltravisorBeaconWorkItemTimeoutMs: "1800000"
+      RETOLD_DATA_MAPPER_BOOTSTRAP_CONNECTIONS: '[{"BeaconName":"databeacon","ConnectionName":"main","Type":"MySQL","Config":{"Server":"aggfilter-mysql","Port":3306,"Database":"aggfilter","User":"root","Password":"retold1234567890"},"AutoConnect":true,"Description":"source+target MySQL for aggregate filter validation"},{"BeaconName":"legacy-databeacon","ConnectionName":"main","Type":"MySQL","Config":{"Server":"aggfilter-mysql","Port":3306,"Database":"aggfilter","User":"root","Password":"retold1234567890"},"AutoConnect":true,"Description":"same MySQL through the pre-filter published beacon (S19)"}]'
+    depends_on:
+      ultravisor:
+        condition: service_healthy
+      databeacon:
+        condition: service_started
+      legacy-databeacon:
+        condition: service_started
+      aggfilter-mysql:
+        condition: service_healthy
+
+  runner:
+    image: node:20-alpine
+    restart: "no"
+    volumes:
+      - ./:/app:ro
+    environment:
+      MAPPER_BASE: http://data-mapper:8395
+      SEED_SCOPE: aggregate-filter-validation
+      BEACON_NAME: databeacon
+      CONN_NAME: main
+      LEGACY_BEACON_NAME: legacy-databeacon
+      # ONLY_SCENARIO: "S02,S03"   # comma-separated keys, for iterating
+    command: ["node", "/app/run-aggregate-filter-validation.js"]
+    depends_on:
+      data-mapper:
+        condition: service_started
+      databeacon:
+        condition: service_started
+      legacy-databeacon:
+        condition: service_started
+
+  # Independent ground truth: the runner reads the mapper's own manifests, so
+  # it could in principle be fooled by a reporting bug. This container looks at
+  # what actually landed in the target table, in SQL, after the runner exits.
+  verifier:
+    image: mysql:8.0
+    restart: "no"
+    volumes:
+      - ./verify.sql:/verify.sql:ro
+    command: >
+      sh -c "mysql -h aggfilter-mysql -uroot -pretold1234567890 --table aggfilter < /verify.sql | tee /dev/stderr | grep -q 'ALL CHECKS PASSED'"
+    depends_on:
+      runner:
+        condition: service_completed_successfully

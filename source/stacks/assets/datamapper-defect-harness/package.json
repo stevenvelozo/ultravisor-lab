@@ -1,0 +1,12 @@
+{
+	"name": "datamapper-defect-harness",
+	"version": "1.0.0",
+	"private": true,
+	"description": "Two one-shot/long-running entry points for the ultravisor-lab 'datamapper-remote-source' stack: a session-gated recording proxy that stands in for a row-level-authenticated upstream REST API, and an assertion probe that drives retold-data-mapper PullRecords + CloneStream through Ultravisor and exits 0/1.",
+	"main": "probe.js",
+	"scripts": {
+		"gate": "node session-gate.js",
+		"probe": "node probe.js"
+	},
+	"dependencies": {}
+}
