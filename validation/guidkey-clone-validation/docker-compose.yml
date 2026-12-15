@@ -1,0 +1,201 @@
+name: guidkey-clone-validation
+
+# Self-contained stack validating PassthroughClone with a key-hash GUID
+# (OperationConfiguration.GUIDKey) end to end, as UV operations only: keyless
+# Oracle tables cloned into a Postgres lake.
+#
+# Ultravisor, the databeacon and the data-mapper all build from the local
+# checkout, so the stack tests the code on disk rather than a published image.
+#
+# The same Oracle data is read through three databeacons that differ only in
+# the two settings that decide the text a key arrives as:
+#
+#   source-beacon           NumberAsString on,  TZ=UTC              (the planned settings)
+#   source-beacon-numeric   NumberAsString off, TZ=UTC
+#   source-beacon-chicago   NumberAsString on,  TZ=America/Chicago
+#
+# NumberAsString is process-wide in node-oracledb (it sets oracledb.fetchAsString),
+# so each setting needs its own beacon process.
+#
+#   docker compose up --build -d && docker compose wait verifier
+#   docker compose logs runner verifier
+#   docker compose down -v
+#
+# Not `--abort-on-container-exit --exit-code-from verifier`: the runner's exit
+# triggers the abort, which can reach the verifier as it finishes and turn a
+# passing run into exit 130. `up -d` fails if the runner fails; `wait` returns
+# the verifier's own exit code.
+
+x-source-beacon: &source-beacon
+  build:
+    context: ../../../retold-databeacon
+  depends_on:
+    ultravisor:
+      condition: service_healthy
+    source-oracle:
+      condition: service_healthy
+
+services:
+  source-oracle:
+    image: gvenzl/oracle-free:23-slim-faststart
+    environment:
+      ORACLE_PASSWORD: LabSys1234
+    volumes:
+      - ./oracle-init:/container-entrypoint-initdb.d:ro
+    healthcheck:
+      # Healthy only once the fixture's last table exists, not merely when the
+      # database is open.
+      test: ["CMD-SHELL", "echo \"select 'FIXTURE' || '_LOADED' from FIXTURE_READY;\" | sqlplus -s LABSRC/LabSrc1234@//localhost/FREEPDB1 | grep -q FIXTURE_LOADED"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
+
+  lake-postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: lake1234567890
+      POSTGRES_DB: lake
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d lake"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  ultravisor:
+    build:
+      context: ../../../ultravisor
+    environment:
+      ULTRAVISOR_LOG_LEVEL: info
+      ULTRAVISOR_BOOTSTRAP_USER: admin
+      ULTRAVISOR_BOOTSTRAP_PASSWORD: admin
+      UltravisorBeaconHeartbeatMs: "600000"
+      UltravisorBeaconWorkItemTimeoutMs: "1800000"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"require('http').get('http://localhost:54321/status',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  auth-beacon:
+    build:
+      context: ../../../ultravisor-auth-beacon
+    command: ["node", "bin/ultravisor-auth-beacon.js", "--ultravisor", "http://ultravisor:54321", "--name", "auth-beacon"]
+    depends_on:
+      ultravisor:
+        condition: service_healthy
+
+  source-beacon:
+    <<: *source-beacon
+    environment:
+      TZ: UTC
+      DATABEACON_ULTRAVISOR_URL: http://ultravisor:54321
+      DATABEACON_BEACON_NAME: source-beacon
+      DATABEACON_BEACON_PASSWORD: admin
+      DATABEACON_MAX_CONCURRENT: "5"
+
+  source-beacon-numeric:
+    <<: *source-beacon
+    environment:
+      TZ: UTC
+      DATABEACON_ULTRAVISOR_URL: http://ultravisor:54321
+      DATABEACON_BEACON_NAME: source-beacon-numeric
+      DATABEACON_BEACON_PASSWORD: admin
+      DATABEACON_MAX_CONCURRENT: "5"
+
+  source-beacon-chicago:
+    <<: *source-beacon
+    environment:
+      TZ: America/Chicago
+      DATABEACON_ULTRAVISOR_URL: http://ultravisor:54321
+      DATABEACON_BEACON_NAME: source-beacon-chicago
+      DATABEACON_BEACON_PASSWORD: admin
+      DATABEACON_MAX_CONCURRENT: "5"
+
+  lake-beacon:
+    build:
+      context: ../../../retold-databeacon
+    environment:
+      TZ: UTC
+      DATABEACON_ULTRAVISOR_URL: http://ultravisor:54321
+      DATABEACON_BEACON_NAME: lake-beacon
+      DATABEACON_BEACON_PASSWORD: admin
+      DATABEACON_MAX_CONCURRENT: "5"
+    depends_on:
+      ultravisor:
+        condition: service_healthy
+      lake-postgres:
+        condition: service_healthy
+
+  # Where the data-mapper keeps saved operations. It must carry this name: the
+  # mapper provisions a SQLite connection on it at startup and stores every
+  # operation there.
+  configs-databeacon:
+    build:
+      context: ../../../retold-databeacon
+    environment:
+      DATABEACON_ULTRAVISOR_URL: http://ultravisor:54321
+      DATABEACON_BEACON_NAME: configs-databeacon
+      DATABEACON_BEACON_PASSWORD: admin
+    depends_on:
+      ultravisor:
+        condition: service_healthy
+
+  data-mapper:
+    build:
+      context: ../../../retold-data-mapper
+    command: ["node", "bin/retold-data-mapper.js", "serve", "--ultravisor", "http://ultravisor:54321", "--name", "data-mapper"]
+    environment:
+      RETOLD_DATA_MAPPER_BEACON_USER: admin
+      RETOLD_DATA_MAPPER_BEACON_PASSWORD: admin
+      UltravisorBeaconWorkItemTimeoutMs: "1800000"
+      RETOLD_DATA_MAPPER_BOOTSTRAP_CONNECTIONS: >-
+        [
+        {"BeaconName":"source-beacon","ConnectionName":"source","Type":"Oracle","AutoConnect":true,"Description":"Oracle source, planned settings","Config":{"server":"source-oracle","port":1521,"user":"LABSRC","password":"LabSrc1234","serviceName":"FREEPDB1","NumberAsString":true}},
+        {"BeaconName":"source-beacon-numeric","ConnectionName":"source","Type":"Oracle","AutoConnect":true,"Description":"Oracle source, NumberAsString off","Config":{"server":"source-oracle","port":1521,"user":"LABSRC","password":"LabSrc1234","serviceName":"FREEPDB1","NumberAsString":false}},
+        {"BeaconName":"source-beacon-chicago","ConnectionName":"source","Type":"Oracle","AutoConnect":true,"Description":"Oracle source, TZ=America/Chicago","Config":{"server":"source-oracle","port":1521,"user":"LABSRC","password":"LabSrc1234","serviceName":"FREEPDB1","NumberAsString":true}},
+        {"BeaconName":"lake-beacon","ConnectionName":"lake","Type":"PostgreSQL","AutoConnect":true,"Description":"Postgres lake","Config":{"host":"lake-postgres","port":5432,"user":"postgres","password":"lake1234567890","database":"lake"}}
+        ]
+    depends_on:
+      ultravisor:
+        condition: service_healthy
+      source-beacon:
+        condition: service_started
+      source-beacon-numeric:
+        condition: service_started
+      source-beacon-chicago:
+        condition: service_started
+      lake-beacon:
+        condition: service_started
+      configs-databeacon:
+        condition: service_started
+
+  runner:
+    build:
+      context: .
+      dockerfile: runner.Dockerfile
+    restart: "no"
+    working_dir: /lab
+    volumes:
+      - ./:/lab:ro
+    environment:
+      MAPPER_BASE: http://data-mapper:8395
+      # ONLY_CHECK: "C01,L01,L02"   # comma-separated keys, for iterating
+    command: ["node", "/lab/run-guidkey-clone-validation.js"]
+    depends_on:
+      data-mapper:
+        condition: service_started
+
+  # Independent ground truth: what landed in the lake, in SQL, after the runner
+  # exits. The expected GUIDs come from the same pinned file the runner uses.
+  verifier:
+    image: postgres:16-alpine
+    restart: "no"
+    volumes:
+      - ./:/lab:ro
+    environment:
+      PGPASSWORD: lake1234567890
+    command: >
+      sh -c "psql -h lake-postgres -U postgres -d lake -v ON_ERROR_STOP=1 -f /lab/verify.sql | tee /dev/stderr | grep -q 'ALL CHECKS PASSED'"
+    depends_on:
+      runner:
+        condition: service_completed_successfully
