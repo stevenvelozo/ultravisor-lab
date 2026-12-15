@@ -25,6 +25,8 @@ DECLARE
 	tmp_extra int;
 	tmp_dupes int;
 	tmp_rows int;
+	tmp_unstamped int;
+	tmp_stamps int;
 BEGIN
 	FOR tmp_target IN SELECT DISTINCT "Target" FROM expected ORDER BY 1
 	LOOP
@@ -37,6 +39,13 @@ BEGIN
 			tmp_missing = 0 AND tmp_extra = 0 AND tmp_dupes = 0,
 			tmp_rows || ' rows; missing ' || tmp_missing || ', unexpected ' || tmp_extra || ', duplicated ' || tmp_dupes);
 		DROP TABLE landed;
+		EXECUTE format('SELECT count(*) FILTER (WHERE coalesce("LastRunStamp", '''') = ''''), count(DISTINCT "LastRunStamp") FROM %I WHERE "Deleted" = 0', tmp_target)
+			INTO tmp_unstamped, tmp_stamps;
+		IF tmp_rows > 0 THEN
+			INSERT INTO verdict VALUES (tmp_target || ' rows all carry one run stamp',
+				tmp_unstamped = 0 AND tmp_stamps = 1,
+				tmp_unstamped || ' unstamped, ' || tmp_stamps || ' distinct stamp(s)');
+		END IF;
 	END LOOP;
 END $$;
 
@@ -72,11 +81,13 @@ INSERT INTO verdict SELECT 'DATE values read in UTC land as stored in Oracle', c
 INSERT INTO verdict SELECT 'DATE values read in America/Chicago land shifted by 5-6 hours, the gap pair merged', count(*) = 4, string_agg("EVENT_AT"::text, ', ' ORDER BY "EVENT_AT")
 	FROM "Mirror_BOOK_EVENT_CHI" WHERE "EVENT_AT" IN ('2024-01-15 06:00:00', '2024-07-04 18:45:10', '2024-03-10 08:30:00', '2024-11-03 06:30:00');
 
--- Known gaps, asserted as they stand today.
-INSERT INTO verdict SELECT 'KNOWN GAP: the trailing-blank pair merged into one row', count(*) = 2, count(*) || ' rows from 3 source rows'
+-- Collisions the run stamp count caught (C02 failed its run, C04 reported it):
+-- the rows still merge, since the count runs after the writes.
+INSERT INTO verdict SELECT 'the trailing-blank pair merged into one row (its run failed on the stamp count)', count(*) = 2, count(*) || ' rows from 3 source rows'
 	FROM "Mirror_SHELF_LABEL" WHERE "Deleted" = 0;
-INSERT INTO verdict SELECT 'KNOWN GAP: the microsecond pair merged; the later write won', count(*) = 1, string_agg("NOTE", ', ')
+INSERT INTO verdict SELECT 'the microsecond pair merged; the later write won (its run reported the collision)', count(*) = 1, string_agg("NOTE", ', ')
 	FROM "Mirror_BOOK_SCAN" WHERE "SCANNED_AT" = '2024-05-01 10:00:00.123' AND "NOTE" = 'rescan 7 microseconds later';
+-- Known gap, asserted as it stands today, until the lake writer handles NUL.
 INSERT INTO verdict SELECT 'KNOWN GAP: the NUL-key row is absent, its neighbours present', count(*) = 2, string_agg("NOTE_KEY", ', ' ORDER BY "NOTE_KEY")
 	FROM "Mirror_BOOK_NOTE" WHERE "Deleted" = 0;
 

@@ -110,15 +110,19 @@ The tuples encode what the driver delivers (node-oracledb 6.10.0 Thin, against t
 **Save-time validation** (`V01`–`V05`). The mapper refuses a malformed `GUIDKey` with HTTP 400 before a run exists:
 GUIDKey together with GUIDTemplate, no columns, an unknown rule, a length under 16, a column listed twice.
 
-**Clones** (`C01`–`C15`). Each is saved and run through the REST surface. The run's outcome and pulled count are
-asserted, and the lake table must hold exactly the pinned GUID set.
+**Clones** (`C01`–`C15`). Each is saved and run through the REST surface. Each clone has a `RunStamp` on column
+`LastRunStamp`, in `Fail` mode unless the table says `Report`. The runner asserts:
+
+- the run's outcome, its pulled count and the stamp count's `Collapsed` figure;
+- that the lake table holds exactly the pinned GUID set;
+- that every row carries the run's stamp.
 
 | | beacon | table | outcome |
 |---|---|---|---|
 | C01 | planned | `SHELF_COPY` | 11 of 11, every hard character in a key |
-| C02 | planned | `SHELF_LABEL` | **known gap**: 3 pulled, 2 land, run succeeds |
+| C02 | planned | `SHELF_LABEL` | 3 pulled, 2 land; the stamp count finds the collision and the run `Failed` |
 | C03 | planned | `BOOK_EVENT` | 5 of 5 |
-| C04 | planned | `BOOK_SCAN` | **known gap**: 3 pulled, 2 land, run succeeds |
+| C04 | planned | `BOOK_SCAN` | `Report` mode: 3 pulled, 2 land, run succeeds with `Collapsed=1` |
 | C05 | planned | `LEDGER_LINE` | 4 of 4 |
 | C06 | planned | `LEDGER_BIG` | 3 of 3, exact |
 | C07 | planned | `BOOK_NOTE` | **known gap**: the NUL row isn't written; run is `Complete` with task errors and `Errors=1`, and its `ErrorLog` gives no reason |
@@ -127,11 +131,11 @@ asserted, and the lake table must hold exactly the pinned GUID set.
 | C10 | numeric | `LEDGER_LINE` | 4 land, 2 of them under different GUIDs from C05 |
 | C11 | numeric | `LEDGER_BIG` | run `Failed`, names `BATCH_NO`, writes nothing |
 | C12 | chicago | `SHELF_COPY` | the same 11 GUIDs as C01 |
-| C13 | chicago | `BOOK_EVENT` | 5 pulled, 4 land, none sharing a GUID with C03 |
-| C14 | chicago | `BOOK_SCAN` | 3 pulled, 2 land, none sharing a GUID with C04 |
+| C13 | chicago | `BOOK_EVENT` | 5 pulled, 4 land, none sharing a GUID with C03; the spring-forward collision fails the run |
+| C14 | chicago | `BOOK_SCAN` | `Report` mode, as C04: 3 pulled, 2 land, `Collapsed=1`, none sharing a GUID with C04 |
 | C15 | planned | `SHELF_COPY`, key column misspelled | run `Failed`, names the column, writes nothing |
 
-**Re-runs** (`L01`, `L02`). Re-running C01 changes no row and no ID. Next, one row is edited and one inserted in
+**Re-runs** (`L01`, `L02`). Re-running C01 changes no row and no ID, and every row takes the new run's stamp. Next, one row is edited and one inserted in
 Oracle, and C01 runs again. The edit must land in place (same ID), exactly one row is added, and no other ID moves.
 
 **Which beacon settings move a GUID** (`D01`–`D05`). These compare the GUID sets the three beacons landed for the
@@ -139,22 +143,26 @@ same table.
 
 **The verifier** reads the lake in SQL, separately from the runner, and checks:
 
-- every mirror table holds exactly its pinned GUIDs (none missing, extra or duplicated);
+- every mirror table holds exactly its pinned GUIDs (none missing, extra or duplicated), and its rows all carry one
+  run stamp;
 - the failed runs wrote nothing;
 - data columns land as delivered: padding, blanks and the tab are untouched, because the canonical form is only the
   hash input;
 - `NumberAsString` text lands exactly in `numeric` columns, including `.5` and `2^53 + 1`;
 - `DATE` values read in UTC keep their wall clock, while values read in America/Chicago land shifted;
-- the three known gaps are as described above.
+- the C02 and C04 pairs merged into one row each (the stamp count reports a collision; it does not prevent one);
+- the known gap (C07) is as described above.
 
 Its exit code is the stack's exit code.
 
-### The known gaps
+### The known gap
 
-C02, C04 and C07 assert today's behaviour, not the behaviour we want. When the end-of-run duplicate check lands
-(pulled rows versus distinct GUIDs, per table, with a fail or report mode), C02 and C04 should change to expect that
-check's verdict. When the lake writer handles NUL, C07 should expect all three rows to land. Change the expectations
-then, in the same commit as the fix.
+C07 asserts today's behaviour, not the behaviour we want. When the lake writer handles NUL, C07 should expect all
+three rows to land. Change the expectation then, in the same commit as the fix.
+
+The run stamp count runs after the last write, so a collision has already merged its rows by the time it is found.
+`Fail` makes the run fail, so the merge is reported instead of passing silently. It does not keep the second
+record.
 
 ## What it established (2026-12-15)
 
@@ -186,6 +194,6 @@ from the real source.
 ## Related
 
 - Unit coverage of the rule and the compiler/validator: `retold-data-mapper/test/KeyHashGUID_tests.js`,
-  `retold-data-mapper/test/CloneStreamGUIDKey_tests.js`
+  `retold-data-mapper/test/CloneStreamGUIDKey_tests.js`; the run stamp: `retold-data-mapper/test/CloneStreamRunStamp_tests.js`
 - In-process smoke over SQLite (no Docker): `retold-data-mapper/test/smoke-clonestream-guidkey.js`
 - The stack this one is modelled on: `../aggregate-filter-validation`

@@ -42,6 +42,7 @@ const ORACLE = { user: 'LABSRC', password: 'LabSrc1234', connectString: (process
 const LAKE = { host: process.env.LAKE_HOST || 'lake-postgres', port: 5432, user: 'postgres', password: 'lake1234567890', database: 'lake' };
 
 const GUID_PREFIX = 'BK_';
+const STAMP_COLUMN = 'LastRunStamp';
 const EXPECTED = JSON.parse(libFs.readFileSync(libPath.join(__dirname, 'expected-guids.json'), 'utf8'));
 
 const BEACON_PLANNED = 'source-beacon';
@@ -94,9 +95,12 @@ const TABLES =
 
 // ── The clones ──────────────────────────────────────────────────────────
 // Outcome 'complete', 'partial' (the run flags task errors and reports Errors
-// rows unwritten) or 'failed'; Pulled is the source row count the run must
-// report; the landed GUID set must equal expected-guids.json for the Target
-// (phase 'initial' unless the clone says otherwise).
+// rows unwritten), 'collapsed' (every row was written, then the run stamp's
+// count found records sharing a GUID and failed the run) or 'failed' (stopped
+// before writing); Pulled is the source row count the run must report;
+// Collapsed is what the stamp count must find (0 unless given); OnCollision is
+// the clone's RunStamp mode (Fail unless given); the landed GUID set must equal
+// expected-guids.json for the Target (phase 'initial').
 const CLONES =
 [
 	{
@@ -106,9 +110,9 @@ const CLONES =
 	},
 	{
 		Key: 'C02', Beacon: BEACON_PLANNED, Source: 'SHELF_LABEL', Target: 'Mirror_SHELF_LABEL',
-		Name: 'two keys that differ only by a trailing blank',
-		Note: 'KNOWN GAP: both rows hash to one GUID and the second upserts over the first; the run reports success. Once the end-of-run duplicate check lands this clone must end Failed (or report the collision) instead.',
-		Outcome: 'complete', Pulled: 3
+		Name: 'two keys that differ only by a trailing blank: the run stamp count fails the run',
+		Note: 'both rows hash to one GUID and the second upserts over the first; the end-of-run count finds 2 stamped rows for 3 written and fails the run, naming the collision.',
+		Outcome: 'collapsed', Pulled: 3, Collapsed: 1, ExpectedError: /3 records were written but only 2 rows carry this run's stamp: 1 record\(s\) shared a GUID/
 	},
 	{
 		Key: 'C03', Beacon: BEACON_PLANNED, Source: 'BOOK_EVENT', Target: 'Mirror_BOOK_EVENT',
@@ -117,9 +121,9 @@ const CLONES =
 	},
 	{
 		Key: 'C04', Beacon: BEACON_PLANNED, Source: 'BOOK_SCAN', Target: 'Mirror_BOOK_SCAN',
-		Name: 'TIMESTAMP(6) key with two rows 7 microseconds apart',
-		Note: 'KNOWN GAP: the beacon delivers milliseconds, so the two rows share a GUID and one is lost silently. A table with this key shape needs a duplicate check that reports rather than fails.',
-		Outcome: 'complete', Pulled: 3
+		Name: 'TIMESTAMP(6) key with two rows 7 microseconds apart: Report mode counts the collision',
+		Note: 'the beacon delivers milliseconds, so the two rows share a GUID; in Report mode the run completes and reports Collapsed=1.',
+		Outcome: 'complete', Pulled: 3, OnCollision: 'Report', Collapsed: 1
 	},
 	{
 		Key: 'C05', Beacon: BEACON_PLANNED, Source: 'LEDGER_LINE', Target: 'Mirror_LEDGER_LINE',
@@ -164,13 +168,13 @@ const CLONES =
 	},
 	{
 		Key: 'C13', Beacon: BEACON_CHICAGO, Source: 'BOOK_EVENT', Target: 'Mirror_BOOK_EVENT_CHI',
-		Name: 'TZ=America/Chicago: every DATE-keyed GUID moves, and the spring-forward pair collides',
-		Outcome: 'complete', Pulled: 5
+		Name: 'TZ=America/Chicago: every DATE-keyed GUID moves, and the spring-forward pair collides and fails the run',
+		Outcome: 'collapsed', Pulled: 5, Collapsed: 1, ExpectedError: /5 records were written but only 4 rows carry this run's stamp/
 	},
 	{
 		Key: 'C14', Beacon: BEACON_CHICAGO, Source: 'BOOK_SCAN', Target: 'Mirror_BOOK_SCAN_CHI',
-		Name: 'TZ=America/Chicago: every TIMESTAMP-keyed GUID moves',
-		Outcome: 'complete', Pulled: 3
+		Name: 'TZ=America/Chicago: every TIMESTAMP-keyed GUID moves (Report mode, as C04)',
+		Outcome: 'complete', Pulled: 3, OnCollision: 'Report', Collapsed: 1
 	},
 	{
 		Key: 'C15', Beacon: BEACON_PLANNED, Source: 'SHELF_COPY', Target: 'Mirror_SHELF_COPY_BAD',
@@ -338,7 +342,8 @@ function lakeTableFor(pTarget, pSource)
 		{ Column: 'UpdatingIDUser', Type: 'UpdateIDUser', Size: 'int' },
 		{ Column: 'Deleted', Type: 'Deleted', Size: 'Default' },
 		{ Column: 'DeleteDate', Type: 'DeleteDate', Size: 'Default' },
-		{ Column: 'DeletingIDUser', Type: 'DeleteIDUser', Size: 'int' }
+		{ Column: 'DeletingIDUser', Type: 'DeleteIDUser', Size: 'int' },
+		{ Column: STAMP_COLUMN, Type: 'String', Size: '128' }
 	];
 	for (let tmpCol of TABLES[pSource].Columns)
 	{
@@ -533,6 +538,33 @@ async function lakeRows(pTarget)
 	return tmpMap;
 }
 
+/**
+ * Every live row in a mirror table must carry one and the same run stamp: the
+ * run's, when the run reported it.
+ *
+ * @param {string} pTarget - lake table
+ * @param {string|null} pStamp - the stamp the run reported, or null when the run failed after writing
+ *
+ * @return {Promise<Array<string>>} problems, empty when every row carries it
+ */
+async function compareStamps(pTarget, pStamp)
+{
+	let tmpStamps = new Set([ ...(await lakeRows(pTarget)).values() ].map((pRow) => pRow[STAMP_COLUMN] || ''));
+	if (tmpStamps.has(''))
+	{
+		return [ 'row(s) without a run stamp' ];
+	}
+	if (tmpStamps.size > 1)
+	{
+		return [ tmpStamps.size + ' different run stamps in one run\'s rows: ' + [ ...tmpStamps ].slice(0, 3).join(', ') ];
+	}
+	if ((pStamp !== null) && !tmpStamps.has(pStamp))
+	{
+		return [ 'the rows carry stamp ' + [ ...tmpStamps ].join(', ') + ', the run reported ' + pStamp ];
+	}
+	return [];
+}
+
 function expectedGUIDs(pTarget, pPhases)
 {
 	return new Set(EXPECTED.filter((pE) => pE.Target === pTarget && pPhases.indexOf(pE.Phase) >= 0).map((pE) => pE.GUID));
@@ -591,6 +623,7 @@ async function runClone(pClone)
 	{
 		Entity: pClone.Target,
 		GUIDKey: { Columns: pClone.GUIDKeyColumns || TABLES[pClone.Source].Key, Prefix: GUID_PREFIX },
+		RunStamp: { Column: STAMP_COLUMN, OnCollision: pClone.OnCollision || 'Fail' },
 		SortField: TABLES[pClone.Source].Key.join(','),
 		BatchSize: 500
 	};
@@ -620,7 +653,18 @@ async function runClone(pClone)
 	}
 
 	let tmpProblems = [];
-	if (pClone.Outcome === 'partial')
+	if (pClone.Outcome === 'collapsed')
+	{
+		if (tmpRun.Ok)
+		{
+			tmpProblems.push('the run SUCCEEDED (' + tmpRun.Status + ') although records shared a GUID');
+		}
+		if (!pClone.ExpectedError.test(tmpRun.ErrorText))
+		{
+			tmpProblems.push('the error does not match ' + pClone.ExpectedError + ': ' + tmpRun.ErrorText.slice(0, 240));
+		}
+	}
+	else if (pClone.Outcome === 'partial')
 	{
 		if (tmpRun.Ok)
 		{
@@ -635,18 +679,26 @@ async function runClone(pClone)
 	{
 		tmpProblems.push('run did not complete cleanly (' + tmpRun.Status + '): ' + tmpRun.ErrorText.slice(0, 240));
 	}
-	if (tmpRun.Outputs.Pulled !== pClone.Pulled)
+	if ((pClone.Outcome !== 'collapsed') && (tmpRun.Outputs.Pulled !== pClone.Pulled))
 	{
 		tmpProblems.push('pulled ' + tmpRun.Outputs.Pulled + ', expected ' + pClone.Pulled);
 	}
+	if ((pClone.Outcome !== 'collapsed') && (tmpRun.Outputs.Collapsed !== (pClone.Collapsed || 0)))
+	{
+		tmpProblems.push('the stamp count reported Collapsed=' + tmpRun.Outputs.Collapsed + ', expected ' + (pClone.Collapsed || 0));
+	}
 	tmpProblems = tmpProblems.concat(await compareLanded(pClone.Target, [ 'initial' ]));
+	tmpProblems = tmpProblems.concat(await compareStamps(pClone.Target, (pClone.Outcome === 'collapsed') ? null : tmpRun.Outputs.RunStamp));
 	if (tmpProblems.length > 0 && tmpRun.Outputs.Errors)
 	{
 		tmpProblems.push('clone outputs: Errors=' + tmpRun.Outputs.Errors + ' ErrorLog=' + JSON.stringify(tmpRun.Outputs.ErrorLog || []).slice(0, 400));
 	}
 	let tmpLandedCount = (await lakeRows(pClone.Target)).size;
 	return record(pClone.Key, pClone.Name, tmpProblems.length === 0,
-		tmpProblems.length ? tmpProblems.join('; ') : ('pulled ' + tmpRun.Outputs.Pulled + ', wrote ' + tmpRun.Outputs.Written + ', ' + tmpLandedCount + ' row(s) landed under the pinned GUIDs' + (pClone.Note ? ' — ' + pClone.Note : '')));
+		tmpProblems.length ? tmpProblems.join('; ')
+			: (pClone.Outcome === 'collapsed')
+				? ('run ' + tmpRun.Status + ' as expected, ' + tmpLandedCount + ' row(s) landed under the pinned GUIDs' + (pClone.Note ? ' — ' + pClone.Note : ''))
+				: ('pulled ' + tmpRun.Outputs.Pulled + ', wrote ' + tmpRun.Outputs.Written + ', ' + tmpRun.Outputs.Stamped + ' stamped, collapsed ' + tmpRun.Outputs.Collapsed + ', ' + tmpLandedCount + ' row(s) landed under the pinned GUIDs' + (pClone.Note ? ' — ' + pClone.Note : '')));
 }
 
 async function runSaveReject(pCase)
@@ -675,7 +727,8 @@ async function runLifecycle()
 	let tmpIdsBefore = new Map([ ...tmpBefore ].map(([ pGUID, pRow ]) => [ pGUID, pRow['ID' + tmpClone.Target] ]));
 
 	// L01: re-run with no source change.
-	let tmpConfig = { Entity: tmpClone.Target, GUIDKey: { Columns: TABLES.SHELF_COPY.Key, Prefix: GUID_PREFIX }, SortField: TABLES.SHELF_COPY.Key.join(','), BatchSize: 500 };
+	let tmpStampBefore = [ ...tmpBefore.values() ][0][STAMP_COLUMN];
+	let tmpConfig = { Entity: tmpClone.Target, GUIDKey: { Columns: TABLES.SHELF_COPY.Key, Prefix: GUID_PREFIX }, RunStamp: { Column: STAMP_COLUMN }, SortField: TABLES.SHELF_COPY.Key.join(','), BatchSize: 500 };
 	let tmpOp = operationFor('guidkey-c01', 'C01 ' + tmpClone.Name, BEACON_PLANNED, 'SHELF_COPY', tmpClone.Target, tmpConfig);
 	let tmpRun = await saveAndRun(tmpOp);
 	let tmpAfter = await lakeRows(tmpClone.Target);
@@ -693,7 +746,12 @@ async function runLifecycle()
 	{
 		tmpProblems.push(tmpMovedIds.length + ' row(s) changed ID or vanished');
 	}
-	record('L01', 're-running the clone adds nothing and keeps every ID', tmpProblems.length === 0, tmpProblems.join('; ') || (tmpAfter.size + ' rows, IDs unchanged'));
+	tmpProblems = tmpProblems.concat(await compareStamps(tmpClone.Target, tmpRun.Outputs.RunStamp));
+	if (tmpRun.Outputs.RunStamp === tmpStampBefore)
+	{
+		tmpProblems.push('the re-run reused the first run\'s stamp [' + tmpStampBefore + ']');
+	}
+	record('L01', 're-running the clone adds nothing, keeps every ID and re-stamps every row', tmpProblems.length === 0, tmpProblems.join('; ') || (tmpAfter.size + ' rows, IDs unchanged, all restamped'));
 
 	// L02: edit one row and add one in Oracle, then re-run.
 	let tmpOra = await libOracle.getConnection(ORACLE);
@@ -719,6 +777,7 @@ async function runLifecycle()
 		tmpProblems.push('pulled ' + tmpRun.Outputs.Pulled + ', expected 12');
 	}
 	tmpProblems = tmpProblems.concat(await compareLanded(tmpClone.Target, [ 'initial', 'added' ]));
+	tmpProblems = tmpProblems.concat(await compareStamps(tmpClone.Target, tmpRun.Outputs.RunStamp));
 	let tmpEdited = EXPECTED.find((pE) => pE.Target === tmpClone.Target && pE.Tuple === '0-441-17271-7|Aisle 3|1').GUID;
 	let tmpEditedRow = tmpFinal.get(tmpEdited);
 	if (!tmpEditedRow || tmpEditedRow.TITLE !== 'Dune (revised)')
